@@ -110,7 +110,7 @@ pub extern "C" fn close_from_fs(fd: i32) -> i32 {
         fs().close(fd);
     }
 
-    unsafe { kompo_wrap::CLOSE_HANDLE(fd) } // the inner fd came from dup(), so close it
+    unsafe { kompo_wrap::CLOSE_HANDLE(fd) } // the inner fd is a real one, so close it
 }
 
 fn stat_resolved(path: &[u8], stat: *mut libc::stat) -> i32 {
@@ -192,6 +192,22 @@ pub extern "C" fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::siz
         Some(read_bytes) => read_bytes,
         None => enoent() as isize,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn lseek_from_fs(
+    fd: libc::c_int,
+    offset: libc::off_t,
+    whence: libc::c_int,
+) -> libc::off_t {
+    if !util::is_fd_exists_in_kompo(fd) {
+        return unsafe { kompo_wrap::LSEEK_HANDLE(fd, offset, whence) };
+    }
+
+    fs().seek(fd, offset, whence).unwrap_or_else(|| {
+        errno::set_errno(errno::Errno(libc::EINVAL));
+        -1
+    })
 }
 
 #[unsafe(no_mangle)]

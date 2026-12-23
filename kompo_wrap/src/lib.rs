@@ -101,6 +101,7 @@ open_hook!(open, (path: *const libc::c_char, oflag: libc::c_int), flags: oflag);
 open_hook!(openat, (dirfd: libc::c_int, pathname: *const libc::c_char, flags: libc::c_int), flags: flags);
 syscall_hook!(mmap, (addr: *mut libc::c_void, length: libc::size_t, prot: libc::c_int, flags: libc::c_int, fd: libc::c_int, offset: libc::off_t) -> *mut libc::c_void);
 syscall_hook!(read, (fd: libc::c_int, buf: *mut libc::c_void, count: libc::size_t) -> libc::ssize_t);
+syscall_hook!(lseek, (fd: libc::c_int, offset: libc::off_t, whence: libc::c_int) -> libc::off_t);
 syscall_hook!(stat, (path: *const libc::c_char, buf: *mut libc::stat) -> libc::c_int);
 syscall_hook!(fstat, (fildes: libc::c_int, buf: *mut libc::stat) -> libc::c_int);
 syscall_hook!(fstatat, (dirfd: libc::c_int, pathname: *const libc::c_char, buf: *mut libc::stat, flags: libc::c_int) -> libc::c_int);

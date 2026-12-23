@@ -52,7 +52,7 @@ struct OpenFile {
 
 /// Open file descriptors, indexed directly by fd.
 ///
-/// The fds come from `dup(0)`, so they are real, unique, and dense -- a plain
+/// The fds come from `open(2)`, so they are real, unique, and dense -- a plain
 /// vector beats a hash map here.
 #[derive(Default)]
 struct FdTable {
@@ -212,7 +212,9 @@ impl<'a> Fs<'a> {
     /// ENOENT -- does not have to resolve the path a second time.
     pub fn open_node(&self, id: NodeId) -> Option<i32> {
         // A real fd, so it can never collide with one the process already has.
-        let fd = unsafe { libc::dup(0) };
+        // Ruby may wait for it to become readable, in a Ractor for one, so it
+        // must be of something that never makes a reader wait, unlike stdin.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
         }
@@ -255,6 +257,21 @@ impl<'a> Fs<'a> {
 
         buf[..n].copy_from_slice(&data[offset..offset + n]);
         Some(n as isize)
+    }
+
+    /// `lseek(2)`. `None` when the position asked for does not exist.
+    pub fn seek(&self, fd: i32, offset: i64, whence: i32) -> Option<i64> {
+        let mut fds = self.fds.write().ok()?;
+        let open = fds.get_mut(fd)?;
+        let from = match whence {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => open.offset as i64,
+            libc::SEEK_END => self.tree.data(open.node).map_or(0, <[u8]>::len) as i64,
+            _ => return None,
+        };
+        let to = from.checked_add(offset).filter(|&to| to >= 0)?;
+        open.offset = to as u64;
+        Some(to)
     }
 
     pub fn close(&self, fd: i32) -> i32 {
@@ -481,7 +498,7 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
-    /// Release both halves of an open: the table entry and the `dup(0)` fd.
+    /// Release both halves of an open: the table entry and the fd.
     fn release(fs: &Fs, fd: i32) {
         fs.close(fd);
         unsafe { libc::close(fd) };
@@ -516,6 +533,43 @@ mod tests {
         assert_eq!(fs.close(fd), 0);
         assert!(!fs.is_fd_exists(fd));
         unsafe { libc::close(fd) };
+    }
+
+    /// Ruby waits on the fd itself before it reads in a Ractor or under a fiber
+    /// scheduler, and used to wait for stdin.
+    #[test]
+    fn an_open_file_is_not_stdin() {
+        let fs = fs();
+        let fd = fs.open(b"/usr/bin/ls").unwrap();
+        let (mut opened, mut null) = (zeroed_stat(), zeroed_stat());
+        unsafe {
+            assert_eq!(libc::fstat(fd, &mut opened), 0);
+            assert_eq!(libc::stat(c"/dev/null".as_ptr(), &mut null), 0);
+        }
+        assert_eq!(opened.st_rdev, null.st_rdev);
+        release(&fs, fd);
+    }
+
+    #[test]
+    fn seek_moves_the_cursor_of_its_own_fd() {
+        let fs = fs();
+        let fd = fs.open(b"/usr/bin/ls").unwrap(); // "ls_content"
+        let other = fs.open(b"/usr/bin/ls").unwrap();
+        let mut buf = [0u8; 3];
+        fs.read(fd, &mut buf);
+        assert_eq!(fs.seek(fd, 0, libc::SEEK_CUR), Some(3));
+        assert_eq!(fs.seek(fd, -2, libc::SEEK_CUR), Some(1));
+        fs.read(fd, &mut buf);
+        assert_eq!(&buf, b"s_c");
+        assert_eq!(fs.seek(fd, -3, libc::SEEK_END), Some(7));
+        fs.read(fd, &mut buf);
+        assert_eq!(&buf, b"ent");
+        assert_eq!(fs.seek(fd, 20, libc::SEEK_SET), Some(20));
+        assert_eq!(fs.read(fd, &mut buf), Some(0));
+        assert_eq!(fs.seek(fd, -1, libc::SEEK_SET), None);
+        assert_eq!(fs.seek(other, 0, libc::SEEK_CUR), Some(0));
+        release(&fs, fd);
+        release(&fs, other);
     }
 
     #[test]
