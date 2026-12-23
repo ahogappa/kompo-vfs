@@ -317,6 +317,47 @@ mod tests {
         assert!(result == 0 || result == -1);
     }
 
+    /// Through `open` and `read` themselves rather than their `_from_fs`
+    /// halves, since that is the way in for Ruby and for the standard library.
+    #[test]
+    fn the_libc_symbols_reach_the_image() {
+        let mut buf = [0u8; 20];
+        unsafe {
+            let fd = libc::open(c"/test/hello.txt".as_ptr(), libc::O_RDONLY);
+            assert!(fd >= 0);
+            assert_eq!(libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()), 13);
+            libc::close(fd);
+        }
+        assert_eq!(&buf[..13], b"Hello, World!");
+    }
+
+    /// `mode` is a variadic argument, so it is lost whenever either side of the
+    /// hook disagrees with C about where those are passed.
+    #[test]
+    fn creating_a_real_file_keeps_its_mode() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        const FLAGS: libc::c_int = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY;
+
+        for (name, mode) in [("open", 0o600), ("openat", 0o400)] {
+            let path = std::env::temp_dir().join(format!("kompo-{name}-{}", std::process::id()));
+            let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let fd = unsafe {
+                match name {
+                    "open" => libc::open(c_path.as_ptr(), FLAGS, mode),
+                    _ => libc::openat(libc::AT_FDCWD, c_path.as_ptr(), FLAGS, mode),
+                }
+            };
+            assert!(fd >= 0, "{name}: {}", std::io::Error::last_os_error());
+            unsafe { libc::close(fd) };
+
+            let created = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(created, mode as u32, "{name}");
+        }
+    }
+
     #[test]
     fn test_open_nonexistent_file() {
         let path = CString::new("/test/nonexistent.txt").unwrap();

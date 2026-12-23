@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Build on Rust 1.99 and later, which reject a definition of `open`, `read` or `close` whose type differs from C's
+- Read the `mode` of `open` and `openat` as the variadic argument it is, so a packed binary built with Rust 1.99 or later creates files with the right permissions on Apple silicon
+- Write `KOMPO_VFS_VERSION` beside the static libraries on Cargo 1.100, which moved `OUT_DIR`
+
 ## [0.7.0] - 2026-08-01
 
 ### Added
