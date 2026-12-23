@@ -20,7 +20,7 @@ fn enoent() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub fn mmap_from_fs(
+pub extern "C" fn mmap_from_fs(
     addr: *mut libc::c_void,
     length: libc::size_t,
     prot: libc::c_int,
@@ -70,44 +70,42 @@ fn open_resolved(path: &[u8], oflag: libc::c_int) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub fn open_from_fs(path: *const libc::c_char, oflag: libc::c_int, mode: libc::mode_t) -> i32 {
+pub extern "C" fn open_from_fs(
+    path: *const libc::c_char,
+    oflag: libc::c_int,
+    mode: libc::mode_t,
+) -> i32 {
     let raw = unsafe { util::path_bytes(path) };
 
     match util::kompo_path(raw) {
         Some(resolved) => open_resolved(&resolved, oflag),
-        None => unsafe { kompo_wrap::OPEN_HANDLE(path, oflag, mode) },
+        None => unsafe { kompo_wrap::OPEN_HANDLE(path, oflag, mode as libc::c_uint) },
     }
 }
 
 /// # Safety
 /// `pathname` must be a valid pointer to a null-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe fn openat_from_fs(
+pub unsafe extern "C" fn openat_from_fs(
     dirfd: libc::c_int,
     pathname: *const libc::c_char,
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> libc::c_int {
-    #[cfg(target_os = "linux")]
-    let is_create_flag =
-        flags & libc::O_CREAT == libc::O_CREAT || flags & libc::O_TMPFILE == libc::O_TMPFILE;
-    #[cfg(not(target_os = "linux"))]
-    let is_create_flag = flags & libc::O_CREAT == libc::O_CREAT;
-
-    if is_create_flag {
-        return unsafe { kompo_wrap::OPENAT_HANDLE(dirfd, pathname, flags, mode) };
+    if kompo_wrap::creates_file(flags) {
+        return unsafe { kompo_wrap::OPENAT_HANDLE(dirfd, pathname, flags, mode as libc::c_uint) };
     }
 
     let raw = unsafe { util::path_bytes(pathname) };
 
     match util::kompo_path_at(dirfd, raw) {
         Some(resolved) => open_resolved(&resolved, flags),
-        None => unsafe { kompo_wrap::OPENAT_HANDLE(dirfd, pathname, flags, mode) },
+        None => unsafe { kompo_wrap::OPENAT_HANDLE(dirfd, pathname, flags, mode as libc::c_uint) },
     }
 }
 
 #[unsafe(no_mangle)]
-pub fn close_from_fs(fd: i32) -> i32 {
+pub extern "C" fn close_from_fs(fd: i32) -> i32 {
     if util::is_fd_exists_in_kompo(fd) {
         fs().close(fd);
     }
@@ -128,7 +126,7 @@ fn stat_resolved(path: &[u8], stat: *mut libc::stat) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub fn stat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
+pub extern "C" fn stat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
     let raw = unsafe { util::path_bytes(path) };
 
     match util::kompo_path(raw) {
@@ -139,7 +137,7 @@ pub fn stat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
 
 /// The image holds no symlinks, so this is `stat`.
 #[unsafe(no_mangle)]
-pub fn lstat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
+pub extern "C" fn lstat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
     let raw = unsafe { util::path_bytes(path) };
 
     match util::kompo_path(raw) {
@@ -151,7 +149,7 @@ pub fn lstat_from_fs(path: *const libc::c_char, stat: *mut libc::stat) -> i32 {
 /// # Safety
 /// `pathname` must be a valid pointer to a null-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe fn fstatat_from_fs(
+pub unsafe extern "C" fn fstatat_from_fs(
     dirfd: libc::c_int,
     pathname: *const libc::c_char,
     buf: *mut libc::stat,
@@ -166,7 +164,7 @@ pub unsafe fn fstatat_from_fs(
 }
 
 #[unsafe(no_mangle)]
-pub fn fstat_from_fs(fd: i32, stat: *mut libc::stat) -> i32 {
+pub extern "C" fn fstat_from_fs(fd: i32, stat: *mut libc::stat) -> i32 {
     if !util::is_fd_exists_in_kompo(fd) {
         return unsafe { kompo_wrap::FSTAT_HANDLE(fd, stat) };
     }
@@ -183,7 +181,7 @@ pub fn fstat_from_fs(fd: i32, stat: *mut libc::stat) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::size_t) -> isize {
+pub extern "C" fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::size_t) -> isize {
     if !util::is_fd_exists_in_kompo(fd) {
         return unsafe { kompo_wrap::READ_HANDLE(fd, buf, count) };
     }
@@ -197,7 +195,7 @@ pub fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::size_t) -> isi
 }
 
 #[unsafe(no_mangle)]
-pub fn getcwd_from_fs(buf: *mut libc::c_char, count: libc::size_t) -> *const libc::c_char {
+pub extern "C" fn getcwd_from_fs(buf: *mut libc::c_char, count: libc::size_t) -> *mut libc::c_char {
     let working_dir = WORKING_DIR.read().unwrap();
     let Some(working_dir) = working_dir.as_deref() else {
         return unsafe { kompo_wrap::GETCWD_HANDLE(buf, count) };
@@ -214,7 +212,7 @@ pub fn getcwd_from_fs(buf: *mut libc::c_char, count: libc::size_t) -> *const lib
 }
 
 #[unsafe(no_mangle)]
-pub fn chdir_from_fs(path: *const libc::c_char) -> libc::c_int {
+pub extern "C" fn chdir_from_fs(path: *const libc::c_char) -> libc::c_int {
     let raw = unsafe { util::path_bytes(path) };
 
     let Some(resolved) = util::kompo_path(raw) else {
@@ -236,7 +234,7 @@ pub fn chdir_from_fs(path: *const libc::c_char) -> libc::c_int {
 }
 
 #[unsafe(no_mangle)]
-pub fn fdopendir_from_fs(fd: i32) -> *mut libc::DIR {
+pub extern "C" fn fdopendir_from_fs(fd: i32) -> *mut libc::DIR {
     if !util::is_fd_exists_in_kompo(fd) {
         return unsafe { kompo_wrap::FDOPENDIR_HANDLE(fd) };
     }
@@ -248,7 +246,7 @@ pub fn fdopendir_from_fs(fd: i32) -> *mut libc::DIR {
 }
 
 #[unsafe(no_mangle)]
-pub fn readdir_from_fs(dir: *mut libc::DIR) -> *mut libc::dirent {
+pub extern "C" fn readdir_from_fs(dir: *mut libc::DIR) -> *mut libc::dirent {
     if !unsafe { util::is_dir_exists_in_kompo(dir) } {
         return unsafe { kompo_wrap::READDIR_HANDLE(dir) };
     }
@@ -262,7 +260,7 @@ pub fn readdir_from_fs(dir: *mut libc::DIR) -> *mut libc::dirent {
 }
 
 #[unsafe(no_mangle)]
-pub fn closedir_from_fs(dir: *mut libc::DIR) -> i32 {
+pub extern "C" fn closedir_from_fs(dir: *mut libc::DIR) -> i32 {
     if !unsafe { util::is_dir_exists_in_kompo(dir) } {
         return unsafe { kompo_wrap::CLOSEDIR_HANDLE(dir) };
     }
@@ -274,7 +272,7 @@ pub fn closedir_from_fs(dir: *mut libc::DIR) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub fn opendir_from_fs(path: *const libc::c_char) -> *mut libc::DIR {
+pub extern "C" fn opendir_from_fs(path: *const libc::c_char) -> *mut libc::DIR {
     let raw = unsafe { util::path_bytes(path) };
 
     let Some(resolved) = util::kompo_path(raw) else {
@@ -288,7 +286,7 @@ pub fn opendir_from_fs(path: *const libc::c_char) -> *mut libc::DIR {
 }
 
 #[unsafe(no_mangle)]
-pub fn rewinddir_from_fs(dir: *mut libc::DIR) {
+pub extern "C" fn rewinddir_from_fs(dir: *mut libc::DIR) {
     if !unsafe { util::is_dir_exists_in_kompo(dir) } {
         unsafe { kompo_wrap::REWINDDIR_HANDLE(dir) };
         return;
@@ -302,10 +300,10 @@ pub fn rewinddir_from_fs(dir: *mut libc::DIR) {
 /// `path` must be a valid pointer to a null-terminated C string, and
 /// `resolved_path` either null or a buffer of at least `PATH_MAX` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn realpath_from_fs(
+pub unsafe extern "C" fn realpath_from_fs(
     path: *const libc::c_char,
     resolved_path: *mut libc::c_char,
-) -> *const libc::c_char {
+) -> *mut libc::c_char {
     let raw = unsafe { util::path_bytes(path) };
 
     let Some(resolved) = util::kompo_path(raw) else {
@@ -341,7 +339,7 @@ pub unsafe extern "C-unwind" fn realpath_from_fs(
 /// `mkdir` on a directory that is already in the image succeeds; everything
 /// else inside the image fails, since the image is read only.
 #[unsafe(no_mangle)]
-pub fn mkdir_from_fs(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_int {
+pub extern "C" fn mkdir_from_fs(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_int {
     let raw = unsafe { util::path_bytes(path) };
 
     let Some(resolved) = util::kompo_path(raw) else {
@@ -357,12 +355,12 @@ pub fn mkdir_from_fs(path: *const libc::c_char, mode: libc::mode_t) -> libc::c_i
 
 #[cfg(target_os = "macos")]
 #[unsafe(no_mangle)]
-pub fn getattrlist_from_fs(
+pub extern "C" fn getattrlist_from_fs(
     path: *const libc::c_char,
     attr_list: *mut libc::c_void,
     attr_buf: *mut libc::c_void,
     attr_buf_size: libc::size_t,
-    options: libc::c_ulong,
+    options: u32,
 ) -> libc::c_int {
     let raw = unsafe { util::path_bytes(path) };
 
