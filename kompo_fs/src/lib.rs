@@ -1,3 +1,4 @@
+mod dirs;
 mod glue;
 pub mod util;
 use std::ffi::CString;
@@ -481,6 +482,19 @@ mod tests {
         let result = glue::closedir_from_fs(dir);
         // closedir may return error because underlying fd is from dup
         assert!(result == 0 || result == -1);
+    }
+
+    /// Whose a `DIR *` is cannot be read from the memory behind it, which for one
+    /// of libc's includes the listing of the directory.
+    #[test]
+    fn a_directory_we_did_not_hand_out_is_not_ours() {
+        let fd = glue::open_from_fs(c"/test".as_ptr(), libc::O_RDONLY, 0);
+        let mut lookalike = fs().fdopendir(fd).unwrap();
+        let dir = (&raw mut lookalike) as *mut libc::DIR;
+
+        assert!(dirs::get(dir).is_none());
+        assert!(dirs::take_back(dir).is_none());
+        glue::close_from_fs(fd);
     }
 
     #[test]

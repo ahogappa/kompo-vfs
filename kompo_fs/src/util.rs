@@ -103,22 +103,6 @@ pub fn is_fd_exists_in_kompo(fd: i32) -> bool {
     FS.get().is_some_and(|fs| fs.is_fd_exists(fd))
 }
 
-/// # Safety
-/// `dir` must be a valid pointer to an `FsDir` that was previously allocated by
-/// this crate.
-pub unsafe fn is_dir_exists_in_kompo(dir: *mut libc::DIR) -> bool {
-    let Some(fs) = FS.get() else {
-        return false;
-    };
-    if dir.is_null() {
-        return false;
-    }
-
-    let dir = unsafe { &*(dir as *const kompo_tree::FsDir) };
-
-    fs.is_dir_exists(dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::ffi::CString;
 
-use crate::{WORKING_DIR, fs, util};
+use crate::{WORKING_DIR, dirs, fs, util};
 
 fn enoent() -> i32 {
     errno::set_errno(errno::Errno(libc::ENOENT));
@@ -255,33 +255,25 @@ pub extern "C" fn fdopendir_from_fs(fd: i32) -> *mut libc::DIR {
         return unsafe { kompo_wrap::FDOPENDIR_HANDLE(fd) };
     }
 
-    match fs().fdopendir(fd) {
-        Some(dir) => Box::into_raw(Box::new(dir)) as *mut libc::DIR,
-        None => std::ptr::null_mut(),
-    }
+    fs().fdopendir(fd)
+        .map_or(std::ptr::null_mut(), dirs::hand_out)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn readdir_from_fs(dir: *mut libc::DIR) -> *mut libc::dirent {
-    if !unsafe { util::is_dir_exists_in_kompo(dir) } {
-        return unsafe { kompo_wrap::READDIR_HANDLE(dir) };
+    // The entry points into the handle and is only rewritten by the next
+    // readdir -- the same contract as readdir(3).
+    match dirs::get(dir) {
+        Some(handle) => fs().readdir(handle).unwrap_or(std::ptr::null_mut()),
+        None => unsafe { kompo_wrap::READDIR_HANDLE(dir) },
     }
-
-    // The DIR* stays the caller's until closedir, so borrow it. The entry
-    // points into it and is only rewritten by the next readdir -- the same
-    // contract as readdir(3).
-    let handle = unsafe { &mut *(dir as *mut kompo_tree::FsDir) };
-
-    fs().readdir(handle).unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn closedir_from_fs(dir: *mut libc::DIR) -> i32 {
-    if !unsafe { util::is_dir_exists_in_kompo(dir) } {
+    let Some(handle) = dirs::take_back(dir) else {
         return unsafe { kompo_wrap::CLOSEDIR_HANDLE(dir) };
-    }
-
-    let handle = unsafe { Box::from_raw(dir as *mut kompo_tree::FsDir) };
+    };
     fs().closedir(&handle);
 
     unsafe { kompo_wrap::CLOSE_HANDLE(handle.fd) }
@@ -295,21 +287,16 @@ pub extern "C" fn opendir_from_fs(path: *const libc::c_char) -> *mut libc::DIR {
         return unsafe { kompo_wrap::OPENDIR_HANDLE(path) };
     };
 
-    match fs().opendir(&resolved) {
-        Some(dir) => Box::into_raw(Box::new(dir)) as *mut libc::DIR,
-        None => std::ptr::null_mut(),
-    }
+    fs().opendir(&resolved)
+        .map_or(std::ptr::null_mut(), dirs::hand_out)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rewinddir_from_fs(dir: *mut libc::DIR) {
-    if !unsafe { util::is_dir_exists_in_kompo(dir) } {
-        unsafe { kompo_wrap::REWINDDIR_HANDLE(dir) };
-        return;
+    match dirs::get(dir) {
+        Some(handle) => fs().rewinddir(handle),
+        None => unsafe { kompo_wrap::REWINDDIR_HANDLE(dir) },
     }
-
-    let handle = unsafe { &mut *(dir as *mut kompo_tree::FsDir) };
-    fs().rewinddir(handle);
 }
 
 /// # Safety
