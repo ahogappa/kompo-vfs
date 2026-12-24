@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
-use crate::{FS, WD, WORKING_DIR};
+use crate::{FS, WD, context};
 
 /// Is `path` inside the packed working directory?
 ///
@@ -20,7 +20,7 @@ pub fn is_under_kompo_working_dir(path: &[u8]) -> bool {
 /// `WD` is a linker constant, so the `strlen` behind `CStr::from_ptr` finds the
 /// same answer every time -- and this runs on the reject path of every
 /// intercepted call, before we know the path is not ours.
-fn working_dir_prefix() -> &'static [u8] {
+pub fn working_dir_prefix() -> &'static [u8] {
     static PREFIX: OnceLock<&'static [u8]> = OnceLock::new();
 
     PREFIX.get_or_init(|| unsafe { CStr::from_ptr(&raw const WD) }.to_bytes())
@@ -66,18 +66,19 @@ pub fn join_normalized(base: &[u8], rel: &[u8]) -> Vec<u8> {
 /// The absolute path this call should resolve inside the image, or `None` when
 /// it belongs to the real filesystem.
 ///
-/// An absolute path is borrowed as-is; a relative one is joined onto the
-/// working directory, which only means anything while that directory is itself
-/// inside the image.
+/// Where the image is visible, an absolute path below the packed directory is
+/// borrowed as-is and a relative one is joined onto the working directory, which
+/// only means anything while that directory is itself inside the image. What is
+/// not below the packed directory was never packed, `/dev/null` for one, and
+/// stays reachable.
 pub fn kompo_path(path: &[u8]) -> Option<Cow<'_, [u8]>> {
-    if path.first() == Some(&b'/') {
-        return is_under_kompo_working_dir(path).then_some(Cow::Borrowed(path));
-    }
+    context::with_image(|working_dir| {
+        if path.first() == Some(&b'/') {
+            return is_under_kompo_working_dir(path).then_some(Cow::Borrowed(path));
+        }
 
-    let working_dir = WORKING_DIR.read().ok()?;
-    let working_dir = working_dir.as_deref()?;
-
-    Some(Cow::Owned(join_normalized(working_dir, path)))
+        working_dir.resolve(path).map(Cow::Owned)
+    })?
 }
 
 /// Like [`kompo_path`], for the `*at` calls.
@@ -101,22 +102,6 @@ pub unsafe fn path_bytes<'a>(path: *const libc::c_char) -> &'a [u8] {
 
 pub fn is_fd_exists_in_kompo(fd: i32) -> bool {
     FS.get().is_some_and(|fs| fs.is_fd_exists(fd))
-}
-
-/// # Safety
-/// `dir` must be a valid pointer to an `FsDir` that was previously allocated by
-/// this crate.
-pub unsafe fn is_dir_exists_in_kompo(dir: *mut libc::DIR) -> bool {
-    let Some(fs) = FS.get() else {
-        return false;
-    };
-    if dir.is_null() {
-        return false;
-    }
-
-    let dir = unsafe { &*(dir as *const kompo_tree::FsDir) };
-
-    fs.is_dir_exists(dir)
 }
 
 #[cfg(test)]

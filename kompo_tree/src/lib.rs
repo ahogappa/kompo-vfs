@@ -23,7 +23,8 @@ mod tree;
 
 pub use tree::{NodeId, path_count};
 
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use tree::Tree;
 
 /// Fake device number, shared with `kompo_storage` so both report the same
@@ -44,15 +45,16 @@ pub const fn inode(id: NodeId) -> u64 {
     INO_BASE | id as u64
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct OpenFile {
     node: NodeId,
-    offset: u64,
+    /// Shared by the copies `dup(2)` makes, as the position of a real file is.
+    offset: Arc<AtomicU64>,
 }
 
 /// Open file descriptors, indexed directly by fd.
 ///
-/// The fds come from `dup(0)`, so they are real, unique, and dense -- a plain
+/// The fds come from `open(2)`, so they are real, unique, and dense -- a plain
 /// vector beats a hash map here.
 #[derive(Default)]
 struct FdTable {
@@ -73,10 +75,6 @@ impl FdTable {
 
     fn get(&self, fd: i32) -> Option<&OpenFile> {
         self.slots.get(fd as usize)?.as_ref()
-    }
-
-    fn get_mut(&mut self, fd: i32) -> Option<&mut OpenFile> {
-        self.slots.get_mut(fd as usize)?.as_mut()
     }
 
     fn remove(&mut self, fd: i32) -> Option<OpenFile> {
@@ -212,7 +210,9 @@ impl<'a> Fs<'a> {
     /// ENOENT -- does not have to resolve the path a second time.
     pub fn open_node(&self, id: NodeId) -> Option<i32> {
         // A real fd, so it can never collide with one the process already has.
-        let fd = unsafe { libc::dup(0) };
+        // Ruby may wait for it to become readable, in a Ractor for one, so it
+        // must be of something that never makes a reader wait, unlike stdin.
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
         }
@@ -224,7 +224,7 @@ impl<'a> Fs<'a> {
             fd,
             OpenFile {
                 node: id,
-                offset: 0,
+                offset: Arc::default(),
             },
         );
         Some(fd)
@@ -240,16 +240,16 @@ impl<'a> Fs<'a> {
         // exclusively across a multi-megabyte copy would stall every other
         // packed fd for the duration.
         let (data, offset, n) = {
-            let mut fds = self.fds.write().ok()?;
-            let open = fds.get_mut(fd)?;
+            let fds = self.fds.write().ok()?;
+            let open = fds.get(fd)?;
             // A directory has no body, so `data` is what rejects it.
             let data = self.tree.data(open.node)?;
-            let offset = open.offset as usize;
+            let offset = open.offset.load(Ordering::Relaxed) as usize;
             if offset >= data.len() {
                 return Some(0);
             }
             let n = (data.len() - offset).min(buf.len());
-            open.offset += n as u64;
+            open.offset.store((offset + n) as u64, Ordering::Relaxed);
             (data, offset, n)
         };
 
@@ -257,11 +257,53 @@ impl<'a> Fs<'a> {
         Some(n as isize)
     }
 
+    /// `pread(2)`: from a position of its own, leaving the one of the fd alone.
+    pub fn read_at(&self, fd: i32, buf: &mut [u8], offset: u64) -> Option<isize> {
+        let node = self.fds.read().ok()?.get(fd)?.node;
+        let data = self.tree.data(node)?;
+        let rest = data.get(offset as usize..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+
+        buf[..n].copy_from_slice(&rest[..n]);
+        Some(n as isize)
+    }
+
+    /// The body of a file, `None` for a directory.
+    pub fn data(&self, id: NodeId) -> Option<&'a [u8]> {
+        self.tree.data(id)
+    }
+
+    /// `lseek(2)`. `None` when the position asked for does not exist.
+    pub fn seek(&self, fd: i32, offset: i64, whence: i32) -> Option<i64> {
+        let fds = self.fds.write().ok()?;
+        let open = fds.get(fd)?;
+        let from = match whence {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => open.offset.load(Ordering::Relaxed) as i64,
+            libc::SEEK_END => self.tree.data(open.node).map_or(0, <[u8]>::len) as i64,
+            _ => return None,
+        };
+        let to = from.checked_add(offset).filter(|&to| to >= 0)?;
+        open.offset.store(to as u64, Ordering::Relaxed);
+        Some(to)
+    }
+
     pub fn close(&self, fd: i32) -> i32 {
         if let Ok(mut fds) = self.fds.write() {
             fds.remove(fd);
         }
         0
+    }
+
+    /// `copy` now names the same open file as `fd`, whatever it named before.
+    pub fn copy_fd(&self, fd: i32, copy: i32) {
+        let Ok(mut fds) = self.fds.write() else {
+            return;
+        };
+        match fds.get(fd).cloned() {
+            Some(open) => fds.insert(copy, open),
+            None => drop(fds.remove(copy)),
+        }
     }
 
     pub fn is_fd_exists(&self, fd: i32) -> bool {
@@ -279,11 +321,11 @@ impl<'a> Fs<'a> {
     }
 
     pub fn fdopendir(&self, fd: i32) -> Option<FsDir> {
-        let open = *self.fds.read().ok()?.get(fd)?;
-        if !self.tree.is_dir(open.node) {
+        let node = self.fds.read().ok()?.get(fd)?.node;
+        if !self.tree.is_dir(node) {
             return None;
         }
-        Some(FsDir::new(fd, open.node))
+        Some(FsDir::new(fd, node))
     }
 
     /// Next entry, or a null pointer at end of directory.
@@ -340,7 +382,15 @@ impl<'a> Fs<'a> {
     }
 
     pub fn rewinddir(&self, dir: &mut FsDir) {
-        dir.offset = 0;
+        self.seekdir(dir, 0);
+    }
+
+    pub fn telldir(&self, dir: &FsDir) -> u32 {
+        dir.offset
+    }
+
+    pub fn seekdir(&self, dir: &mut FsDir, offset: u32) {
+        dir.offset = offset;
     }
 
     pub fn is_dir_exists(&self, dir: &FsDir) -> bool {
@@ -481,7 +531,7 @@ mod tests {
         unsafe { std::mem::zeroed() }
     }
 
-    /// Release both halves of an open: the table entry and the `dup(0)` fd.
+    /// Release both halves of an open: the table entry and the fd.
     fn release(fs: &Fs, fd: i32) {
         fs.close(fd);
         unsafe { libc::close(fd) };
@@ -516,6 +566,43 @@ mod tests {
         assert_eq!(fs.close(fd), 0);
         assert!(!fs.is_fd_exists(fd));
         unsafe { libc::close(fd) };
+    }
+
+    /// Ruby waits on the fd itself before it reads in a Ractor or under a fiber
+    /// scheduler, and used to wait for stdin.
+    #[test]
+    fn an_open_file_is_not_stdin() {
+        let fs = fs();
+        let fd = fs.open(b"/usr/bin/ls").unwrap();
+        let (mut opened, mut null) = (zeroed_stat(), zeroed_stat());
+        unsafe {
+            assert_eq!(libc::fstat(fd, &mut opened), 0);
+            assert_eq!(libc::stat(c"/dev/null".as_ptr(), &mut null), 0);
+        }
+        assert_eq!(opened.st_rdev, null.st_rdev);
+        release(&fs, fd);
+    }
+
+    #[test]
+    fn seek_moves_the_cursor_of_its_own_fd() {
+        let fs = fs();
+        let fd = fs.open(b"/usr/bin/ls").unwrap(); // "ls_content"
+        let other = fs.open(b"/usr/bin/ls").unwrap();
+        let mut buf = [0u8; 3];
+        fs.read(fd, &mut buf);
+        assert_eq!(fs.seek(fd, 0, libc::SEEK_CUR), Some(3));
+        assert_eq!(fs.seek(fd, -2, libc::SEEK_CUR), Some(1));
+        fs.read(fd, &mut buf);
+        assert_eq!(&buf, b"s_c");
+        assert_eq!(fs.seek(fd, -3, libc::SEEK_END), Some(7));
+        fs.read(fd, &mut buf);
+        assert_eq!(&buf, b"ent");
+        assert_eq!(fs.seek(fd, 20, libc::SEEK_SET), Some(20));
+        assert_eq!(fs.read(fd, &mut buf), Some(0));
+        assert_eq!(fs.seek(fd, -1, libc::SEEK_SET), None);
+        assert_eq!(fs.seek(other, 0, libc::SEEK_CUR), Some(0));
+        release(&fs, fd);
+        release(&fs, other);
     }
 
     #[test]
