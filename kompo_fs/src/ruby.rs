@@ -1,5 +1,7 @@
 //! What we use of Ruby's C API, declared by hand to do without its headers.
 
+use std::ffi::CStr;
+
 #[allow(clippy::upper_case_acronyms)]
 pub type VALUE = u64;
 #[allow(clippy::upper_case_acronyms)]
@@ -9,10 +11,39 @@ pub const FALSE: VALUE = 0x00;
 pub const NIL: VALUE = 0x04;
 pub const TRUE: VALUE = 0x14;
 
-pub const EVENT_RAISE: u32 = 0x0080;
-pub const EVENT_THREAD_BEGIN: u32 = 0x0400;
-pub const EVENT_THREAD_END: u32 = 0x0800;
-pub const EVENT_FIBER_SWITCH: u32 = 0x1000;
+/// Is this Ruby 4.1 or later? That one changed parts of its C API that a compiler
+/// takes from the headers, and for us only the version tells which are true.
+pub fn is_since_4_1() -> bool {
+    let version = unsafe { ruby_api_version };
+
+    version >= [4, 1, 0]
+}
+
+/// The bits of an `rb_event_flag_t`.
+pub struct Events {
+    pub raise: u32,
+    pub thread_begin: u32,
+    pub thread_end: u32,
+    pub fiber_switch: u32,
+}
+
+pub fn events() -> &'static Events {
+    if is_since_4_1() {
+        &Events {
+            raise: 1 << 16,
+            thread_begin: 1 << 17,
+            thread_end: 1 << 18,
+            fiber_switch: 1 << 19,
+        }
+    } else {
+        &Events {
+            raise: 0x0080,
+            thread_begin: 0x0400,
+            thread_end: 0x0800,
+            fiber_switch: 0x1000,
+        }
+    }
+}
 
 pub type EventHook = unsafe extern "C-unwind" fn(u32, VALUE, VALUE, ID, VALUE);
 /// Called with whatever was given along with it.
@@ -22,26 +53,52 @@ pub type Method = unsafe extern "C-unwind" fn(VALUE) -> VALUE;
 /// A method that takes whatever it is given, for an arity of -1.
 pub type VariadicMethod = unsafe extern "C-unwind" fn(libc::c_int, *const VALUE, VALUE) -> VALUE;
 
-/// `rb_data_type_t`.
+/// `rb_data_type_t`. How many functions it has room for depends on the Ruby, and
+/// with that where the fields after them are.
 #[repr(C)]
-pub struct DataType {
-    pub name: *const libc::c_char,
-    pub mark: Option<unsafe extern "C" fn(*mut libc::c_void)>,
-    pub free: Option<unsafe extern "C" fn(*mut libc::c_void)>,
-    pub size: Option<unsafe extern "C" fn(*const libc::c_void) -> usize>,
-    pub compact: Option<unsafe extern "C" fn(*mut libc::c_void)>,
-    pub reserved: *mut libc::c_void,
-    pub parent: *const DataType,
-    pub data: *mut libc::c_void,
-    pub flags: VALUE,
+pub struct DataType<const UNUSED: usize> {
+    name: *const libc::c_char,
+    mark: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    free: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    size: Option<unsafe extern "C" fn(*const libc::c_void) -> usize>,
+    compact: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    unused: [*const libc::c_void; UNUSED],
+    parent: *const libc::c_void,
+    data: *mut libc::c_void,
+    flags: VALUE,
 }
 
-unsafe impl Sync for DataType {}
+/// Before Ruby 4.1.
+pub type OldDataType = DataType<1>;
+pub type NewDataType = DataType<8>;
+
+unsafe impl<const UNUSED: usize> Sync for DataType<UNUSED> {}
+
+impl<const UNUSED: usize> DataType<UNUSED> {
+    pub const fn new(
+        name: &'static CStr,
+        free: unsafe extern "C" fn(*mut libc::c_void),
+        flags: VALUE,
+    ) -> Self {
+        Self {
+            name: name.as_ptr(),
+            mark: None,
+            free: Some(free),
+            size: None,
+            compact: None,
+            unused: [std::ptr::null(); UNUSED],
+            parent: std::ptr::null(),
+            data: std::ptr::null_mut(),
+            flags,
+        }
+    }
+}
 
 pub const FREE_IMMEDIATELY: VALUE = 1;
 pub const FROZEN_SHAREABLE: VALUE = 1 << 8;
 
 unsafe extern "C-unwind" {
+    pub static ruby_api_version: [libc::c_int; 3];
     pub static rb_cObject: VALUE;
     pub static rb_cString: VALUE;
     pub static rb_mKernel: VALUE;
@@ -87,9 +144,9 @@ unsafe extern "C-unwind" {
     pub fn rb_data_typed_object_wrap(
         class: VALUE,
         data: *mut libc::c_void,
-        data_type: *const DataType,
+        data_type: *const libc::c_void,
     ) -> VALUE;
-    pub fn rb_check_typeddata(object: VALUE, data_type: *const DataType) -> *mut libc::c_void;
+    pub fn rb_check_typeddata(object: VALUE, data_type: *const libc::c_void) -> *mut libc::c_void;
     pub fn rb_ractor_make_shareable(object: VALUE) -> VALUE;
     pub fn rb_ractor_local_storage_value_newkey() -> *mut libc::c_void;
     pub fn rb_ractor_local_storage_value(key: *mut libc::c_void) -> VALUE;

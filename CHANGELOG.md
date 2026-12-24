@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Make `Kompo.context { }` work: the embedded files are visible inside the block, in the threads and fibers made there, and while a file is loaded by `require`, `require_relative`, `load` or `autoload`. Needs Ruby 3.3 or later. `Kompo` is a module now, and `require "kompo/context"` is a no-op, so that a program can load the stand-in of the kompo gem when it is not packed
 - Add `kompo_fs_hide_outside_context`, which leaves everything outside the block to the real filesystem, absolute paths below the packed directory included. A `main.c` that does not call it behaves as before
+- Support Ruby 4.1, as far as its development version of 2026-12-24 shows
 
 ### Fixed
 - Stop handing out a duplicate of stdin as the fd of an embedded file. Reading one in a Ractor, or with M:N threads, waited until stdin had something to read

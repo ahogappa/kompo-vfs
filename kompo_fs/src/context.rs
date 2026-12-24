@@ -23,17 +23,17 @@ use crate::{WORKING_DIR, app_dir};
 
 /// Shareable, because it does get to other Ractors: one made inside a block starts
 /// with a copy of the storage.
-static CONTEXT_TYPE: DataType = DataType {
-    name: c"Kompo context".as_ptr(),
-    mark: None,
-    free: Some(free_context),
-    size: None,
-    compact: None,
-    reserved: std::ptr::null_mut(),
-    parent: std::ptr::null(),
-    data: std::ptr::null_mut(),
-    flags: FREE_IMMEDIATELY | FROZEN_SHAREABLE,
-};
+const CONTEXT_FLAGS: VALUE = FREE_IMMEDIATELY | FROZEN_SHAREABLE;
+static CONTEXT_TYPE: NewDataType = DataType::new(c"Kompo context", free_context, CONTEXT_FLAGS);
+static OLD_CONTEXT_TYPE: OldDataType = DataType::new(c"Kompo context", free_context, CONTEXT_FLAGS);
+
+fn context_type() -> *const libc::c_void {
+    if is_since_4_1() {
+        (&raw const CONTEXT_TYPE).cast()
+    } else {
+        (&raw const OLD_CONTEXT_TYPE).cast()
+    }
+}
 
 /// One run of a block. The threads made inside it share it, so they also share
 /// its working directory, as the threads of a process do.
@@ -205,7 +205,7 @@ unsafe fn context_of_this_ractor(stored: VALUE) -> *const Context {
     }
 
     unsafe {
-        let context = rb_check_typeddata(stored, &CONTEXT_TYPE) as *const Context;
+        let context = rb_check_typeddata(stored, context_type()) as *const Context;
 
         if (*context).ractor == rb_ractor_local_storage_value(names().ractor) {
             context
@@ -229,14 +229,14 @@ unsafe fn remember(context: VALUE) {
 }
 
 unsafe extern "C-unwind" fn on_event(event: u32, _: VALUE, _: VALUE, _: ID, _: VALUE) {
-    if event == EVENT_THREAD_END {
+    if event == events().thread_end {
         set_slot_of_current_thread(std::ptr::null());
         return;
     }
 
     let seen = unsafe { rb_attr_get(rb_fiber_current(), names().seen) };
     // Ruby gives up if something is raised while it announces an exception.
-    if seen != NIL || event == EVENT_RAISE {
+    if seen != NIL || event == events().raise {
         set_slot_of_current_thread(unsafe { context_of_this_ractor(seen) });
         return;
     }
@@ -272,6 +272,7 @@ unsafe fn watch_this_ractor() -> VALUE {
     static RACTORS: AtomicU64 = AtomicU64::new(0);
 
     let names = names();
+    let events = events();
 
     unsafe {
         let known = rb_ractor_local_storage_value(names.ractor);
@@ -285,7 +286,7 @@ unsafe fn watch_this_ractor() -> VALUE {
             on_event,
             // An interrupt is served between switching fibers and the event for it,
             // which then never comes. Raising is what does.
-            EVENT_THREAD_BEGIN | EVENT_THREAD_END | EVENT_FIBER_SWITCH | EVENT_RAISE,
+            events.thread_begin | events.thread_end | events.fiber_switch | events.raise,
             NIL,
         );
 
@@ -321,7 +322,7 @@ pub unsafe fn run_inside(body: Body, body_arg: VALUE) -> VALUE {
         let ractor = watch_this_ractor();
 
         let entered =
-            rb_data_typed_object_wrap(rb_cObject, new_context(ractor) as *mut _, &CONTEXT_TYPE);
+            rb_data_typed_object_wrap(rb_cObject, new_context(ractor) as *mut _, context_type());
         let frame = Frame {
             entered: rb_ractor_make_shareable(entered),
             outer: stored(),
@@ -356,7 +357,7 @@ unsafe extern "C-unwind" fn run(frame: VALUE) -> VALUE {
 unsafe extern "C-unwind" fn leave(frame: VALUE) -> VALUE {
     unsafe {
         let Frame { entered, outer, .. } = *(frame as *const Frame);
-        let left = rb_check_typeddata(entered, &CONTEXT_TYPE) as *const Context;
+        let left = rb_check_typeddata(entered, context_type()) as *const Context;
 
         (*left).working_dir.put_process_back();
         remember(outer);
