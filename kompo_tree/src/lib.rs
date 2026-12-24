@@ -23,7 +23,8 @@ mod tree;
 
 pub use tree::{NodeId, path_count};
 
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use tree::Tree;
 
 /// Fake device number, shared with `kompo_storage` so both report the same
@@ -44,10 +45,11 @@ pub const fn inode(id: NodeId) -> u64 {
     INO_BASE | id as u64
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct OpenFile {
     node: NodeId,
-    offset: u64,
+    /// Shared by the copies `dup(2)` makes, as the position of a real file is.
+    offset: Arc<AtomicU64>,
 }
 
 /// Open file descriptors, indexed directly by fd.
@@ -73,10 +75,6 @@ impl FdTable {
 
     fn get(&self, fd: i32) -> Option<&OpenFile> {
         self.slots.get(fd as usize)?.as_ref()
-    }
-
-    fn get_mut(&mut self, fd: i32) -> Option<&mut OpenFile> {
-        self.slots.get_mut(fd as usize)?.as_mut()
     }
 
     fn remove(&mut self, fd: i32) -> Option<OpenFile> {
@@ -226,7 +224,7 @@ impl<'a> Fs<'a> {
             fd,
             OpenFile {
                 node: id,
-                offset: 0,
+                offset: Arc::default(),
             },
         );
         Some(fd)
@@ -242,16 +240,16 @@ impl<'a> Fs<'a> {
         // exclusively across a multi-megabyte copy would stall every other
         // packed fd for the duration.
         let (data, offset, n) = {
-            let mut fds = self.fds.write().ok()?;
-            let open = fds.get_mut(fd)?;
+            let fds = self.fds.write().ok()?;
+            let open = fds.get(fd)?;
             // A directory has no body, so `data` is what rejects it.
             let data = self.tree.data(open.node)?;
-            let offset = open.offset as usize;
+            let offset = open.offset.load(Ordering::Relaxed) as usize;
             if offset >= data.len() {
                 return Some(0);
             }
             let n = (data.len() - offset).min(buf.len());
-            open.offset += n as u64;
+            open.offset.store((offset + n) as u64, Ordering::Relaxed);
             (data, offset, n)
         };
 
@@ -259,18 +257,34 @@ impl<'a> Fs<'a> {
         Some(n as isize)
     }
 
+    /// `pread(2)`: from a position of its own, leaving the one of the fd alone.
+    pub fn read_at(&self, fd: i32, buf: &mut [u8], offset: u64) -> Option<isize> {
+        let node = self.fds.read().ok()?.get(fd)?.node;
+        let data = self.tree.data(node)?;
+        let rest = data.get(offset as usize..).unwrap_or_default();
+        let n = rest.len().min(buf.len());
+
+        buf[..n].copy_from_slice(&rest[..n]);
+        Some(n as isize)
+    }
+
+    /// The body of a file, `None` for a directory.
+    pub fn data(&self, id: NodeId) -> Option<&'a [u8]> {
+        self.tree.data(id)
+    }
+
     /// `lseek(2)`. `None` when the position asked for does not exist.
     pub fn seek(&self, fd: i32, offset: i64, whence: i32) -> Option<i64> {
-        let mut fds = self.fds.write().ok()?;
-        let open = fds.get_mut(fd)?;
+        let fds = self.fds.write().ok()?;
+        let open = fds.get(fd)?;
         let from = match whence {
             libc::SEEK_SET => 0,
-            libc::SEEK_CUR => open.offset as i64,
+            libc::SEEK_CUR => open.offset.load(Ordering::Relaxed) as i64,
             libc::SEEK_END => self.tree.data(open.node).map_or(0, <[u8]>::len) as i64,
             _ => return None,
         };
         let to = from.checked_add(offset).filter(|&to| to >= 0)?;
-        open.offset = to as u64;
+        open.offset.store(to as u64, Ordering::Relaxed);
         Some(to)
     }
 
@@ -279,6 +293,17 @@ impl<'a> Fs<'a> {
             fds.remove(fd);
         }
         0
+    }
+
+    /// `copy` now names the same open file as `fd`, whatever it named before.
+    pub fn copy_fd(&self, fd: i32, copy: i32) {
+        let Ok(mut fds) = self.fds.write() else {
+            return;
+        };
+        match fds.get(fd).cloned() {
+            Some(open) => fds.insert(copy, open),
+            None => drop(fds.remove(copy)),
+        }
     }
 
     pub fn is_fd_exists(&self, fd: i32) -> bool {
@@ -296,11 +321,11 @@ impl<'a> Fs<'a> {
     }
 
     pub fn fdopendir(&self, fd: i32) -> Option<FsDir> {
-        let open = *self.fds.read().ok()?.get(fd)?;
-        if !self.tree.is_dir(open.node) {
+        let node = self.fds.read().ok()?.get(fd)?.node;
+        if !self.tree.is_dir(node) {
             return None;
         }
-        Some(FsDir::new(fd, open.node))
+        Some(FsDir::new(fd, node))
     }
 
     /// Next entry, or a null pointer at end of directory.
@@ -357,7 +382,15 @@ impl<'a> Fs<'a> {
     }
 
     pub fn rewinddir(&self, dir: &mut FsDir) {
-        dir.offset = 0;
+        self.seekdir(dir, 0);
+    }
+
+    pub fn telldir(&self, dir: &FsDir) -> u32 {
+        dir.offset
+    }
+
+    pub fn seekdir(&self, dir: &mut FsDir, offset: u32) {
+        dir.offset = offset;
     }
 
     pub fn is_dir_exists(&self, dir: &FsDir) -> bool {

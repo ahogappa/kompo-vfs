@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Stop handing out a duplicate of stdin as the fd of an embedded file. Reading one in a Ractor, or with M:N threads, waited until stdin had something to read
-- Support `seek`, `rewind` and `pos` on embedded files
+- Support `seek`, `rewind`, `pos`, `pread`, `dup` and `reopen` on embedded files, and `tell` and `seek` on embedded directories
+- Answer `File.readable?` and its relatives for embedded files, which were always false, and `File.birthtime`. On Ruby 4.0, `File.stat`, `File.lstat` and with them `Find.find` failed as well
+- Let C libraries open embedded files with `fopen`, as OpenSSL does with a CA file
 - Stop mistaking a real directory for an embedded one while an embedded file is open. Depending on what the directory held, it read as empty, and another file could be closed with it
 - Fill the buffer passed to `getcwd` instead of aborting
 - Keep the parent's current directory when a child process is started with `chdir:`

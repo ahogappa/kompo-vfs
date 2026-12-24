@@ -2,6 +2,7 @@
 
 require "delegate"
 require "timeout"
+require "tempfile"
 require "tmpdir"
 
 APP_DIR = __dir__
@@ -205,6 +206,66 @@ Kompo.context { File.open("lines.txt") }.then do |file|
   check "read after rewind", "one\ntwo\nthree\n", file.read
   file.seek(-6, IO::SEEK_END)
   check "read after seek", "three\n", file.read
+end
+
+# --- every way to look at a file
+
+Kompo.context do
+  check "File.readable?", [true, true, false], [File.readable?("lines.txt"), File.readable?("sub"), File.readable?("none")]
+  check "File.readable_real?", true, File.readable_real?("lines.txt")
+  check "File.writable?", [false, false], [File.writable?("lines.txt"), File.writable?("sub")]
+  check "File.executable?", [false, true], [File.executable?("lines.txt"), File.executable?("sub")]
+  check "File.stat", [14, true], File.stat("lines.txt").then { |stat| [stat.size, stat.file?] }
+  check "File.lstat", true, File.lstat("sub").directory?
+  check "File.birthtime", Time, File.birthtime("lines.txt").class
+
+  File.open("lines.txt") do |file|
+    file.gets
+    check "pread", ["two", 4, "", "two\n"], [file.pread(3, 4), file.pos, file.pread(0, 0), file.gets]
+    check "pread past the end", "", file.pread(5, 12).delete_prefix("e\n")
+    check "birthtime of an open file", Time, file.birthtime.class
+  end
+
+  file = File.open("lines.txt")
+  file.gets
+  copy = file.dup
+  check "dup", "two\n", copy.gets
+  file.close
+  copy.rewind
+  check "a copy outlives the file", "one\n", copy.gets
+  copy.reopen("sub/data.txt")
+  check "reopen", "embedded-sub", copy.read
+  copy.close
+
+  real = Tempfile.create
+  real.write("elsewhere")
+  real.flush
+  file = File.open("lines.txt")
+  file.reopen(real.path)
+  check "reopen as a real file", "elsewhere", file.read
+  file.reopen("lines.txt")
+  check "reopen as an embedded file", "one\n", file.gets
+  file.close
+  File.unlink(real.path)
+
+  require "openssl"
+  add_cert = ->(name) do
+    OpenSSL::X509::Store.new.add_file(name).class
+  rescue OpenSSL::X509::StoreError => e
+    e.class
+  end
+  check "opened by a C library", OpenSSL::X509::Store, add_cert.("cert.pem")
+  check "missing, for a C library", OpenSSL::X509::StoreError, add_cert.("none.pem")
+
+  Dir.open("lib") do |dir|
+    dir.read
+    place = dir.tell
+    second = dir.read
+    dir.read
+    dir.seek(place)
+    check "Dir#seek", second, dir.read
+    check "Dir#fileno", true, IO.for_fd(dir.fileno, autoclose: false).stat.directory?
+  end
 end
 
 # --- threads

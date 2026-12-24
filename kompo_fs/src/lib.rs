@@ -279,6 +279,89 @@ mod tests {
         assert_eq!(&buf[..13], b"Hello, World!");
     }
 
+    #[test]
+    fn a_copy_of_an_fd_shares_its_position() {
+        let mut byte = 0u8;
+        let mut read = |fd| {
+            let n = unsafe { libc::read(fd, (&raw mut byte).cast(), 1) };
+            (n == 1).then_some(byte)
+        };
+        unsafe {
+            let fd = libc::open(c"/test/hello.txt".as_ptr(), libc::O_RDONLY);
+            let copies = [
+                libc::dup(fd),
+                libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 100),
+                libc::dup2(fd, libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY)),
+            ];
+            assert!(copies[1] >= 100);
+            assert_eq!(read(fd), Some(b'H'));
+            assert_eq!(copies.map(&mut read), b"ell".map(Some));
+
+            libc::close(fd);
+            assert_eq!(read(copies[0]), Some(b'o'));
+
+            // What was a copy is a real file from here on, and has to read as one.
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+            assert_eq!(libc::dup2(null, copies[0]), copies[0]);
+            assert_eq!(read(copies[0]), None);
+
+            for fd in [null].iter().chain(&copies) {
+                libc::close(*fd);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_fortified_calls_reach_the_image() {
+        unsafe extern "C" {
+            fn __open_2(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+            fn __read_chk(fd: i32, buf: *mut u8, count: usize, size: usize) -> isize;
+            fn __pread_chk(fd: i32, buf: *mut u8, count: usize, at: i64, size: usize) -> isize;
+        }
+
+        let mut buf = [0u8; 20];
+        unsafe {
+            let fd = __open_2(c"/test/hello.txt".as_ptr(), libc::O_RDONLY);
+            assert!(fd >= 0);
+            assert_eq!(__pread_chk(fd, buf.as_mut_ptr(), 5, 7, 20), 5);
+            assert_eq!(&buf[..5], b"World");
+            assert_eq!(__read_chk(fd, buf.as_mut_ptr(), 20, 20), 13);
+            libc::close(fd);
+        }
+        assert_eq!(&buf[..13], b"Hello, World!");
+    }
+
+    #[test]
+    fn a_c_stream_reads_the_image() {
+        let mut buf = [0u8; 20];
+        unsafe {
+            let file = libc::fopen(c"/test/hello.txt".as_ptr(), c"rb".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(libc::fread(buf.as_mut_ptr().cast(), 1, 20, file), 13);
+            libc::fclose(file);
+
+            assert!(libc::fopen(c"/test/hello.txt".as_ptr(), c"w".as_ptr()).is_null());
+            assert_eq!(errno::errno().0, libc::EROFS);
+            assert!(libc::fopen(c"/test/none".as_ptr(), c"r".as_ptr()).is_null());
+            assert_eq!(errno::errno().0, libc::ENOENT);
+        }
+        assert_eq!(&buf[..13], b"Hello, World!");
+    }
+
+    #[test]
+    fn access_answers_for_a_read_only_image() {
+        let access = |path: &CStr, mode| match unsafe { libc::access(path.as_ptr(), mode) } {
+            0 => 0,
+            _ => errno::errno().0,
+        };
+
+        assert_eq!(access(c"/test/hello.txt", libc::R_OK), 0);
+        assert_eq!(access(c"/test/hello.txt", libc::W_OK), libc::EROFS);
+        assert_eq!(access(c"/test/hello.txt", libc::X_OK), libc::EACCES);
+        assert_eq!(access(c"/test", libc::R_OK | libc::X_OK), 0);
+        assert_eq!(access(c"/test/none", libc::F_OK), libc::ENOENT);
+    }
     /// `mode` is a variadic argument, so it is lost whenever either side of the
     /// hook disagrees with C about where those are passed.
     #[test]

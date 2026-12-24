@@ -41,7 +41,7 @@ Inside the block:
 - `Dir.pwd` and `Dir.chdir` follow the block, and `Dir.chdir` does not move the threads outside. The exception is changing to a real directory: the process has only one, so everybody moves until the block ends or changes back.
 - Threads and fibers made there are inside too, for as long as they live. Those that already existed are not affected, and neither is a Ractor made inside.
 - The image is read only. Creating a file by a relative path fails.
-- A child process never sees the image, and starts in the real current directory.
+- A child process never sees the image, and starts in the real current directory. An embedded file given to one as its input reads as empty.
 
 A file that was opened inside can be read anywhere.
 

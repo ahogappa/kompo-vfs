@@ -14,9 +14,13 @@ use std::ffi::CString;
 
 use crate::{context, dirs, fs, util};
 
-fn enoent() -> i32 {
-    errno::set_errno(errno::Errno(libc::ENOENT));
+fn fail(errno: i32) -> i32 {
+    errno::set_errno(errno::Errno(errno));
     -1
+}
+
+fn enoent() -> i32 {
+    fail(libc::ENOENT)
 }
 
 #[unsafe(no_mangle)]
@@ -180,6 +184,89 @@ pub extern "C" fn fstat_from_fs(fd: i32, stat: *mut libc::stat) -> i32 {
     }
 }
 
+/// # Safety
+/// `pathname` must be null or point to a null-terminated C string, and `buf` be null
+/// or point to a `struct statx`.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn statx_from_fs(
+    dirfd: libc::c_int,
+    pathname: *const libc::c_char,
+    flags: libc::c_int,
+    mask: libc::c_uint,
+    buf: *mut libc::statx,
+) -> libc::c_int {
+    let real = || unsafe { kompo_wrap::STATX_HANDLE(dirfd, pathname, flags, mask, buf) };
+    if pathname.is_null() || buf.is_null() {
+        // Rust's standard library asks this way whether the kernel has statx(2).
+        return real();
+    }
+
+    let raw = unsafe { util::path_bytes(pathname) };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+
+    let found = if raw.is_empty() && util::is_fd_exists_in_kompo(dirfd) {
+        fs().fstat(dirfd, &mut stat)
+    } else if let Some(resolved) = util::kompo_path_at(dirfd, raw) {
+        fs().stat(&resolved, &mut stat)
+    } else {
+        return real();
+    };
+
+    if found.is_none() {
+        return enoent();
+    }
+
+    let mut statx: libc::statx = unsafe { std::mem::zeroed() };
+    // The times are all zero, and the one of birth is as good as the others.
+    statx.stx_mask = libc::STATX_BASIC_STATS | libc::STATX_BTIME;
+    statx.stx_blksize = stat.st_blksize as _;
+    statx.stx_nlink = stat.st_nlink as _;
+    statx.stx_uid = stat.st_uid;
+    statx.stx_gid = stat.st_gid;
+    statx.stx_mode = stat.st_mode as _;
+    statx.stx_ino = stat.st_ino as _;
+    statx.stx_size = stat.st_size as _;
+    statx.stx_blocks = stat.st_blocks as _;
+    statx.stx_dev_major = libc::major(stat.st_dev);
+    statx.stx_dev_minor = libc::minor(stat.st_dev);
+    unsafe { buf.write(statx) };
+
+    0
+}
+
+fn access_resolved(path: &[u8], mode: libc::c_int) -> libc::c_int {
+    let Some(node) = fs().lookup(path) else {
+        return enoent();
+    };
+
+    if mode & libc::W_OK != 0 {
+        return fail(libc::EROFS);
+    }
+    if mode & libc::X_OK != 0 && !fs().is_dir(node) {
+        return fail(libc::EACCES);
+    }
+
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn access_from_fs(path: *const libc::c_char, mode: libc::c_int) -> libc::c_int {
+    match util::kompo_path(unsafe { util::path_bytes(path) }) {
+        Some(resolved) => access_resolved(&resolved, mode),
+        None => unsafe { kompo_wrap::ACCESS_HANDLE(path, mode) },
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn eaccess_from_fs(path: *const libc::c_char, mode: libc::c_int) -> libc::c_int {
+    match util::kompo_path(unsafe { util::path_bytes(path) }) {
+        Some(resolved) => access_resolved(&resolved, mode),
+        None => unsafe { kompo_wrap::EACCESS_HANDLE(path, mode) },
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::size_t) -> isize {
     if !util::is_fd_exists_in_kompo(fd) {
@@ -191,6 +278,121 @@ pub extern "C" fn read_from_fs(fd: i32, buf: *mut libc::c_void, count: libc::siz
     match fs().read(fd, buf) {
         Some(read_bytes) => read_bytes,
         None => enoent() as isize,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pread_from_fs(
+    fd: libc::c_int,
+    buf: *mut libc::c_void,
+    count: libc::size_t,
+    offset: libc::off_t,
+) -> libc::ssize_t {
+    if !util::is_fd_exists_in_kompo(fd) {
+        return unsafe { kompo_wrap::PREAD_HANDLE(fd, buf, count, offset) };
+    }
+
+    let Ok(offset) = u64::try_from(offset) else {
+        return fail(libc::EINVAL) as _;
+    };
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf as *mut u8, count) };
+
+    fs().read_at(fd, buf, offset)
+        .unwrap_or_else(|| fail(libc::EISDIR) as _)
+}
+
+/// Tell the image that `copy` now is what `fd` is.
+fn note_copy(fd: libc::c_int, copy: libc::c_int) -> libc::c_int {
+    // In a child between `vfork` and `exec` only its own fds have changed.
+    if copy >= 0 && copy != fd && !context::is_vfork_child() {
+        fs().copy_fd(fd, copy);
+    }
+
+    copy
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dup_from_fs(fd: libc::c_int) -> libc::c_int {
+    note_copy(fd, unsafe { kompo_wrap::DUP_HANDLE(fd) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dup2_from_fs(fd: libc::c_int, copy: libc::c_int) -> libc::c_int {
+    note_copy(fd, unsafe { kompo_wrap::DUP2_HANDLE(fd, copy) })
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub extern "C" fn dup3_from_fs(
+    fd: libc::c_int,
+    copy: libc::c_int,
+    flags: libc::c_int,
+) -> libc::c_int {
+    note_copy(fd, unsafe { kompo_wrap::DUP3_HANDLE(fd, copy, flags) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fcntl_from_fs(
+    fd: libc::c_int,
+    cmd: libc::c_int,
+    arg: *mut libc::c_void,
+) -> libc::c_int {
+    let result = unsafe { kompo_wrap::FCNTL_HANDLE(fd, cmd, arg) };
+
+    match cmd {
+        libc::F_DUPFD | libc::F_DUPFD_CLOEXEC => note_copy(fd, result),
+        _ => result,
+    }
+}
+
+/// For libraries written in C: a `FILE *` reads from inside libc, where no hook
+/// of ours is called, so it gets the bytes themselves.
+fn fopen_resolved(path: &[u8], mode: &[u8]) -> *mut libc::FILE {
+    let Some(node) = fs().lookup(path) else {
+        enoent();
+        return std::ptr::null_mut();
+    };
+    if mode.first() != Some(&b'r') || mode.contains(&b'+') {
+        fail(libc::EROFS);
+        return std::ptr::null_mut();
+    }
+    let Some(data) = fs().data(node) else {
+        fail(libc::EISDIR);
+        return std::ptr::null_mut();
+    };
+
+    if data.is_empty() {
+        // `fmemopen` refuses to open nothing on some platforms.
+        return unsafe { kompo_wrap::FOPEN_HANDLE(c"/dev/null".as_ptr(), c"r".as_ptr()) };
+    }
+
+    unsafe { libc::fmemopen(data.as_ptr() as *mut _, data.len(), c"r".as_ptr()) }
+}
+
+/// # Safety
+/// `path` and `mode` must be valid pointers to null-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen_from_fs(
+    path: *const libc::c_char,
+    mode: *const libc::c_char,
+) -> *mut libc::FILE {
+    match util::kompo_path(unsafe { util::path_bytes(path) }) {
+        Some(resolved) => fopen_resolved(&resolved, unsafe { util::path_bytes(mode) }),
+        None => unsafe { kompo_wrap::FOPEN_HANDLE(path, mode) },
+    }
+}
+
+/// # Safety
+/// As for [`fopen_from_fs`].
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fopen64_from_fs(
+    path: *const libc::c_char,
+    mode: *const libc::c_char,
+) -> *mut libc::FILE {
+    match util::kompo_path(unsafe { util::path_bytes(path) }) {
+        Some(resolved) => fopen_resolved(&resolved, unsafe { util::path_bytes(mode) }),
+        None => unsafe { kompo_wrap::FOPEN64_HANDLE(path, mode) },
     }
 }
 
@@ -310,6 +512,30 @@ pub extern "C" fn rewinddir_from_fs(dir: *mut libc::DIR) {
     match dirs::get(dir) {
         Some(handle) => fs().rewinddir(handle),
         None => unsafe { kompo_wrap::REWINDDIR_HANDLE(dir) },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn telldir_from_fs(dir: *mut libc::DIR) -> libc::c_long {
+    match dirs::get(dir) {
+        Some(handle) => fs().telldir(handle).into(),
+        None => unsafe { kompo_wrap::TELLDIR_HANDLE(dir) },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn seekdir_from_fs(dir: *mut libc::DIR, place: libc::c_long) {
+    match dirs::get(dir) {
+        Some(handle) => fs().seekdir(handle, place as u32),
+        None => unsafe { kompo_wrap::SEEKDIR_HANDLE(dir, place) },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dirfd_from_fs(dir: *mut libc::DIR) -> libc::c_int {
+    match dirs::get(dir) {
+        Some(handle) => handle.fd,
+        None => unsafe { kompo_wrap::DIRFD_HANDLE(dir) },
     }
 }
 
