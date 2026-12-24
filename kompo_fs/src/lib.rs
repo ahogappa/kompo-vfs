@@ -1,7 +1,12 @@
+mod context;
 mod dirs;
 mod glue;
+mod loading;
+mod ruby;
 pub mod util;
-use std::ffi::CString;
+mod working_dir;
+
+use working_dir::WorkingDir;
 
 /// The packed filesystem, built the first time a call needs it.
 ///
@@ -14,22 +19,19 @@ pub fn fs() -> &'static kompo_tree::Fs<'static> {
     FS.get_or_init(initialize_fs)
 }
 
-/// Absolute path of the current directory, while it is inside the image.
-pub static WORKING_DIR: std::sync::RwLock<Option<Vec<u8>>> = std::sync::RwLock::new(None);
+/// Where relative paths start for as long as the image is visible everywhere.
+static WORKING_DIR: WorkingDir = WorkingDir::of_process();
 
-pub static THREAD_CONTEXT: std::sync::OnceLock<
-    std::sync::Arc<std::sync::RwLock<std::collections::HashMap<libc::pthread_t, bool>>>,
-> = std::sync::OnceLock::new();
+/// Where they start inside one: the directory of the embedded entrypoint.
+static APP_DIR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 
-#[allow(clippy::upper_case_acronyms)]
-type VALUE = u64;
-
-#[allow(clippy::upper_case_acronyms)]
-enum Ruby {
-    FALSE = 0x00,
-    NIL = 0x04,
-    TRUE = 0x14,
+fn app_dir() -> Vec<u8> {
+    APP_DIR
+        .get()
+        .map_or(util::working_dir_prefix(), Vec::as_slice)
+        .to_vec()
 }
+
 unsafe extern "C" {
     // File data symbols (used when compression is disabled)
     static FILES: libc::c_char;
@@ -63,25 +65,6 @@ unsafe extern "C" {
         source: *const u8,
         source_len: libc::c_ulong,
     ) -> libc::c_int;
-
-    static rb_cObject: VALUE;
-    fn rb_define_class(name: *const libc::c_char, rb_super: VALUE) -> VALUE;
-    // fn rb_string_value_ptr(v: *const VALUE) -> *const libc::c_char;
-    fn rb_define_singleton_method(
-        object: VALUE,
-        name: *const libc::c_char,
-        func: unsafe extern "C" fn(v: VALUE, v2: VALUE) -> VALUE,
-        argc: libc::c_int,
-    );
-    fn rb_need_block();
-    // fn rb_block_proc() -> VALUE;
-    fn rb_ensure(
-        b_proc: unsafe extern "C" fn(VALUE) -> VALUE,
-        data1: VALUE,
-        e_proc: unsafe extern "C" fn(VALUE) -> VALUE,
-        data2: VALUE,
-    ) -> VALUE;
-    fn rb_yield(v: VALUE) -> VALUE;
 }
 
 /// Decompress all files from COMPRESSED_FILES into FILES_BUFFER using zlib
@@ -103,57 +86,6 @@ fn decompress_all_files() {
     if result != 0 {
         // Z_OK = 0
         panic!("zlib uncompress failed with error code: {}", result);
-    }
-}
-
-unsafe extern "C" fn context_func(_: VALUE, _: VALUE) -> VALUE {
-    unsafe { rb_need_block() };
-
-    let binding = std::sync::Arc::clone(
-        THREAD_CONTEXT
-            .get()
-            .expect("not initialized THREAD_CONTEXT"),
-    );
-    {
-        let mut binding = binding.write().expect("THREAD_CONTEXT is posioned");
-        binding.insert(unsafe { libc::pthread_self() }, true);
-    }
-
-    unsafe extern "C" fn close(_: VALUE) -> VALUE {
-        let binding = std::sync::Arc::clone(
-            THREAD_CONTEXT
-                .get()
-                .expect("not initialized THREAD_CONTEXT"),
-        );
-        {
-            let mut binding = binding.write().expect("THREAD_CONTEXT is posioned");
-            binding.insert(unsafe { libc::pthread_self() }, false);
-        }
-
-        Ruby::NIL as VALUE
-    }
-
-    unsafe { rb_ensure(rb_yield, Ruby::NIL as VALUE, close, Ruby::NIL as VALUE) }
-}
-
-unsafe extern "C" fn is_context_func(_: VALUE, _: VALUE) -> VALUE {
-    let binding = std::sync::Arc::clone(
-        THREAD_CONTEXT
-            .get()
-            .expect("not initialized THREAD_CONTEXT"),
-    );
-    {
-        let binding = binding.read().expect("THREAD_CONTEXT is posioned");
-        let thread_id = unsafe { libc::pthread_self() };
-        if let Some(bool) = binding.get(&thread_id) {
-            if *bool {
-                Ruby::TRUE as VALUE
-            } else {
-                Ruby::FALSE as VALUE
-            }
-        } else {
-            unreachable!("not found pthread_t")
-        }
     }
 }
 
@@ -210,14 +142,7 @@ pub fn initialize_fs() -> kompo_tree::Fs<'static> {
 /// This function must be called from Ruby's initialization context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn Init_kompo_fs() {
-    unsafe {
-        let c_name = CString::new("Kompo").unwrap();
-        let context = CString::new("context").unwrap();
-        let is_context = CString::new("context?").unwrap();
-        let class = rb_define_class(c_name.as_ptr(), rb_cObject);
-        rb_define_singleton_method(class, context.as_ptr(), context_func, 0);
-        rb_define_singleton_method(class, is_context.as_ptr(), is_context_func, 0);
-    }
+    unsafe { context::init() };
 }
 
 /// # Safety
@@ -236,7 +161,29 @@ pub unsafe extern "C" fn kompo_fs_set_entrypoint_dir(entrypoint_path: *const lib
         return;
     };
 
-    *WORKING_DIR.write().unwrap() = Some(path[..end].to_vec());
+    WORKING_DIR.enter(path[..end].to_vec());
+    let _ = APP_DIR.set(path[..end].to_vec());
+}
+
+/// From here on, only a `Kompo.context` block sees the image, and what `require`
+/// and its relatives load. Everything else is left to the real filesystem, even a
+/// path below the packed directory.
+///
+/// To be called between `ruby_options` and `ruby_run_node`. Until then Ruby loads
+/// its own files and what `-r` names: `bundler/setup` looks for the Gemfile from the
+/// current directory, and must not find the one of whoever runs the binary.
+///
+/// Where Ruby is too old for the block this does nothing, as there would be no way
+/// left to read an embedded file.
+///
+/// # Safety
+/// Ruby must be initialized, and still have only its main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn kompo_fs_hide_outside_context() {
+    if context::is_supported() {
+        unsafe { loading::load_inside_a_block() };
+        context::need_a_block();
+    }
 }
 
 #[cfg(test)]
@@ -587,7 +534,100 @@ mod tests {
         assert_eq!(glue::stat_from_fs(winding.as_ptr(), &mut stat_buf), 0);
         assert_eq!(stat_buf.st_size, 13);
 
-        WORKING_DIR.write().unwrap().take();
+        WORKING_DIR.use_process_dir();
+    }
+
+    #[test]
+    #[serial]
+    fn the_image_is_visible_only_inside_a_context() {
+        WORKING_DIR.use_process_dir();
+        let size_of = |path: &CStr| {
+            let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+            match glue::stat_from_fs(path.as_ptr(), &mut stat_buf) {
+                0 => Some(stat_buf.st_size),
+                _ => None,
+            }
+        };
+
+        context::tests::with_block_needed(|| {
+            for path in [c"hello.txt", c"/test/hello.txt"] {
+                assert_eq!(size_of(path), None, "{path:?}");
+                assert_eq!(
+                    context::tests::inside(b"/test", || size_of(path)),
+                    Some(13),
+                    "{path:?}"
+                );
+                assert_eq!(size_of(path), None, "{path:?}");
+            }
+
+            // Never packed, so there is nothing to choose between.
+            context::tests::inside(b"/test", || assert!(size_of(c"/dev/null").is_some()));
+        });
+    }
+
+    /// Whoever opened it has chosen already.
+    #[test]
+    #[serial]
+    fn a_file_opened_inside_stays_readable_outside() {
+        context::tests::with_block_needed(|| {
+            let fd = context::tests::inside(b"/test", || {
+                glue::open_from_fs(c"hello.txt".as_ptr(), libc::O_RDONLY, 0)
+            });
+            assert!(fd >= 0);
+
+            let mut buf = [0u8; 20];
+            assert_eq!(glue::read_from_fs(fd, buf.as_mut_ptr() as *mut _, 20), 13);
+            glue::close_from_fs(fd);
+        });
+    }
+
+    /// The process has one directory, so what a context does to it would be felt
+    /// by the threads outside.
+    #[test]
+    #[serial]
+    fn a_context_gives_the_process_its_directory_back() {
+        WORKING_DIR.use_process_dir();
+        let before = std::env::current_dir().unwrap();
+        let elsewhere = std::env::temp_dir().canonicalize().unwrap();
+        let elsewhere = CString::new(elsewhere.to_str().unwrap()).unwrap();
+
+        context::tests::inside(b"/test", || {
+            assert_eq!(std::env::current_dir().unwrap().to_str(), Some("/test"));
+
+            assert_eq!(glue::chdir_from_fs(elsewhere.as_ptr()), 0);
+            assert_eq!(
+                std::env::current_dir().unwrap().to_str(),
+                elsewhere.to_str().ok()
+            );
+
+            assert!(glue::chdir_from_fs(c"/test".as_ptr()) >= 0);
+            context::with_image(|dir| assert_eq!(dir.path().unwrap(), b"/test"));
+
+            glue::chdir_from_fs(elsewhere.as_ptr());
+        });
+
+        assert_eq!(std::env::current_dir().unwrap(), before);
+    }
+
+    #[test]
+    #[serial]
+    fn getcwd_fills_the_buffer_it_is_given() {
+        let mut buf = [1 as libc::c_char; 6];
+
+        context::tests::inside(b"/test", || {
+            let filled = glue::getcwd_from_fs(buf.as_mut_ptr(), buf.len());
+            assert_eq!(unsafe { CStr::from_ptr(filled) }, c"/test");
+
+            assert!(glue::getcwd_from_fs(buf.as_mut_ptr(), 5).is_null());
+            assert_eq!(errno::errno().0, libc::ERANGE);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn chdir_to_nowhere_in_the_image_says_why() {
+        assert_eq!(glue::chdir_from_fs(c"/test/nowhere".as_ptr()), -1);
+        assert_eq!(errno::errno().0, libc::ENOENT);
     }
 
     /// The working directory is matched as a byte prefix, so a sibling whose
@@ -610,7 +650,7 @@ mod tests {
     #[test]
     #[serial]
     fn realpath_canonicalises() {
-        WORKING_DIR.write().unwrap().take();
+        WORKING_DIR.use_process_dir();
 
         let path = CString::new("/test/./hello.txt").unwrap();
         let resolved = unsafe { glue::realpath_from_fs(path.as_ptr(), std::ptr::null_mut()) };
@@ -629,14 +669,15 @@ mod tests {
         let path = CString::new("/app/bin/main.rb").unwrap();
 
         // Clear WORKING_DIR before test
-        WORKING_DIR.write().unwrap().take();
+        WORKING_DIR.use_process_dir();
 
         unsafe {
             kompo_fs_set_entrypoint_dir(path.as_ptr());
         }
 
         // Verify WORKING_DIR is set to the parent directory
-        let working_dir = WORKING_DIR.write().unwrap().take();
+        let working_dir = WORKING_DIR.path();
+        WORKING_DIR.use_process_dir();
         assert!(working_dir.is_some());
         let dir_path = working_dir.unwrap();
         assert_eq!(dir_path, b"/app/bin");
@@ -646,7 +687,7 @@ mod tests {
     #[serial]
     fn test_kompo_fs_set_entrypoint_dir_with_null() {
         // Clear WORKING_DIR before test
-        WORKING_DIR.write().unwrap().take();
+        WORKING_DIR.use_process_dir();
 
         // Should not panic when passing null
         unsafe {
@@ -654,7 +695,8 @@ mod tests {
         }
 
         // Verify WORKING_DIR is still None
-        let working_dir = WORKING_DIR.write().unwrap().take();
+        let working_dir = WORKING_DIR.path();
+        WORKING_DIR.use_process_dir();
         assert!(working_dir.is_none());
     }
 
@@ -664,14 +706,15 @@ mod tests {
         let path = CString::new("/main.rb").unwrap();
 
         // Clear WORKING_DIR before test
-        WORKING_DIR.write().unwrap().take();
+        WORKING_DIR.use_process_dir();
 
         unsafe {
             kompo_fs_set_entrypoint_dir(path.as_ptr());
         }
 
         // Verify WORKING_DIR is set to root
-        let working_dir = WORKING_DIR.write().unwrap().take();
+        let working_dir = WORKING_DIR.path();
+        WORKING_DIR.use_process_dir();
         assert!(working_dir.is_some());
         let dir_path = working_dir.unwrap();
         assert_eq!(dir_path, b"/");

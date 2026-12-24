@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Make `Kompo.context { }` work: the embedded files are visible inside the block, in the threads and fibers made there, and while a file is loaded by `require`, `require_relative`, `load` or `autoload`. Needs Ruby 3.3 or later. `Kompo` is a module now, and `require "kompo/context"` is a no-op, so that a program can load the stand-in of the kompo gem when it is not packed
+- Add `kompo_fs_hide_outside_context`, which leaves everything outside the block to the real filesystem, absolute paths below the packed directory included. A `main.c` that does not call it behaves as before
+
 ### Fixed
 - Stop handing out a duplicate of stdin as the fd of an embedded file. Reading one in a Ractor, or with M:N threads, waited until stdin had something to read
 - Support `seek`, `rewind` and `pos` on embedded files
 - Stop mistaking a real directory for an embedded one while an embedded file is open. Depending on what the directory held, it read as empty, and another file could be closed with it
+- Fill the buffer passed to `getcwd` instead of aborting
+- Keep the parent's current directory when a child process is started with `chdir:`
 - Build on Rust 1.99 and later, which reject a definition of `open`, `read` or `close` whose type differs from C's
 - Read the `mode` of `open` and `openat` as the variadic argument it is, so a packed binary built with Rust 1.99 or later creates files with the right permissions on Apple silicon
 - Write `KOMPO_VFS_VERSION` beside the static libraries on Cargo 1.100, which moved `OUT_DIR`

@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::ffi::CString;
 
-use crate::{WORKING_DIR, dirs, fs, util};
+use crate::{context, dirs, fs, util};
 
 fn enoent() -> i32 {
     errno::set_errno(errno::Errno(libc::ENOENT));
@@ -212,39 +212,53 @@ pub extern "C" fn lseek_from_fs(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn getcwd_from_fs(buf: *mut libc::c_char, count: libc::size_t) -> *mut libc::c_char {
-    let working_dir = WORKING_DIR.read().unwrap();
-    let Some(working_dir) = working_dir.as_deref() else {
+    let Some(working_dir) = context::with_image(|dir| dir.path()).flatten() else {
         return unsafe { kompo_wrap::GETCWD_HANDLE(buf, count) };
     };
 
-    if !buf.is_null() || count != 0 {
-        todo!()
+    let working_dir = CString::new(working_dir).expect("working directory contains a null byte");
+
+    if buf.is_null() {
+        // The caller frees this, matching getcwd(NULL, 0).
+        return working_dir.into_raw();
     }
 
-    // The caller frees this, matching getcwd(NULL, 0).
-    CString::new(working_dir)
-        .expect("working directory contains a null byte")
-        .into_raw()
+    let bytes = working_dir.as_bytes_with_nul();
+    if bytes.len() > count {
+        errno::set_errno(errno::Errno(libc::ERANGE));
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const libc::c_char, buf, bytes.len())
+    };
+
+    buf
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn chdir_from_fs(path: *const libc::c_char) -> libc::c_int {
     let raw = unsafe { util::path_bytes(path) };
+    let chdir = || unsafe { kompo_wrap::CHDIR_HANDLE(path) };
 
-    let Some(resolved) = util::kompo_path(raw) else {
-        let ret = unsafe { kompo_wrap::CHDIR_HANDLE(path) };
-        if ret == 0 {
-            // We left the image, so relative paths are the real filesystem's again.
-            *WORKING_DIR.write().unwrap() = None;
-        }
-        return ret;
+    let resolved = util::kompo_path(raw);
+
+    if context::is_vfork_child() {
+        // The program it is about to run cannot start inside the image.
+        return match resolved {
+            Some(_) => enoent(),
+            None => chdir(),
+        };
+    }
+
+    let Some(resolved) = resolved else {
+        return context::with_image(|dir| dir.leave(chdir)).unwrap_or_else(chdir);
     };
 
     if !fs().is_dir_exists_from_path(&resolved) {
-        return -1;
+        return enoent();
     }
 
-    *WORKING_DIR.write().unwrap() = Some(resolved.into_owned());
+    context::with_image(|dir| dir.enter(resolved.into_owned()));
 
     1 // preserved from the previous implementation; chdir(2) returns 0
 }
